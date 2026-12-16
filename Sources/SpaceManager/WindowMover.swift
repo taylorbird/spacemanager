@@ -203,13 +203,14 @@ final class WindowMover {
     private static let settleDelay: TimeInterval = 0.15
     /// How far each drag event travels from the grab point, in order. Some
     /// apps (Messages) don't start a window drag until the cursor has moved
-    /// more than 3pt; the small first step keeps the window from visibly
-    /// jumping in apps that start at once (Slack, Chrome).
-    private static let nudges: [CGFloat] = [3, 8]
-    /// Chrome 157 (macOS 27.2.1, probed 2026-11-23) only starts a window drag
-    /// from the top ~5pt of its tab strip, and only after the cursor has
-    /// traveled past 8pt: +3,+8 moved it 0/3 times, +3…+30 moved it 3/3.
-    private static let chromeNudges: [CGFloat] = [3, 8, 16, 30]
+    /// more than 3pt, and Chromium-based ones not until it's past 8pt: up to
+    /// +8 moved Chrome 157 0/3 times and Claude (Chromium 156) 0/4, up to
+    /// +30 moved them 3/3 and 8/8 (macOS 27.2.1, probed 2026-11-23 and
+    /// 2026-12-15). Later steps go out only while the window hasn't moved,
+    /// so apps that start early never see them.
+    private static let nudges: [CGFloat] = [3, 8, 16, 30]
+    /// Chrome 157 only starts a window drag from the top ~5pt of its tab
+    /// strip. Claude drags from +2 to +24, so this is Chrome's alone.
     private static let chromeGrabInset: CGFloat = 4
     private static let defaultGrabInset: CGFloat = 12
 
@@ -223,19 +224,20 @@ final class WindowMover {
     /// Between reads of the window's position during the engagement check.
     private static let pollInterval: TimeInterval = 0.015
     /// How long after the first nudge to keep looking before calling the
-    /// candidate dead. Measured 2026-10-19: Slack's first move showed in
-    /// WindowServer 60–100ms after the nudge (AX lagged to ~260ms).
-    private static let engageWindow: TimeInterval = 0.2
+    /// candidate dead: time to post every nudge, then 0.2s for the last to
+    /// show. Measured 2026-10-19: Slack's first move showed in WindowServer
+    /// 60–100ms after the nudge (AX lagged to ~260ms).
+    private static let engageWindow: TimeInterval =
+        nudgeInterval * Double(nudges.count - 1) + 0.2
     /// Between releasing a candidate that didn't engage and pressing the next.
     private static let interPressGap: TimeInterval = 0.03
     /// Nominal cost of one candidate that doesn't engage: the wait before
-    /// the first nudge, the engagement window and the gap (≈0.29s), plus
+    /// the first nudge, the engagement window and the gap (≈0.41s), plus
     /// allowance for the reads.
     private static let perCandidateCost: TimeInterval =
         dragDelay + engageWindow + interPressGap + 0.03
-    /// Ceiling on the whole retry phase. With `maxCandidates` × ~0.32s the
-    /// nominal worst case is ~1.9s; the budget also stops retrying if slow AX
-    /// reads (0.5s timeout each) eat the time instead.
+    /// Ceiling on the whole retry phase: room for about four candidates at
+    /// ~0.44s each, fewer if slow AX reads (0.5s timeout each) eat the time.
     private static let retryBudget: TimeInterval = 2.0
     private static let maxCandidates = 6
     /// Hard ceiling on holding the button down when arrival never comes.
@@ -282,11 +284,6 @@ final class WindowMover {
         /// from here, never from the captured AX frame.
         let baseline: CGPoint
         let startedAt: DispatchTime
-        /// Drag steps for this app (`nudges`, or `chromeNudges`).
-        let nudges: [CGFloat]
-        /// How long after the first nudge to keep looking: `engageWindow`,
-        /// stretched so the last nudge still gets the full window.
-        let engageWindow: TimeInterval
         var candidateIndex = 0
         var stage = Stage.pressing
         /// Where the drag left the cursor; the mouse-up posts here too.
@@ -373,15 +370,10 @@ final class WindowMover {
         // moving the mouse.
         source?.localEventsSuppressionInterval = 0
 
-        let nudges = Self.isChrome(window.pid) ? Self.chromeNudges : Self.nudges
-        // Other apps keep the original window; Chrome's extra nudges each
-        // get the time they need.
-        let engage = nudges == Self.nudges ? Self.engageWindow
-            : Self.nudgeInterval * Double(nudges.count - 1) + Self.engageWindow
         inFlight = Move(uuid: uuid, index: index, window: window, candidates: candidates,
                         restoreCursor: previous, source: source, trackedIDs: tracked,
                         baseline: baseline ?? window.frame.origin,
-                        startedAt: DispatchTime.now(), nudges: nudges, engageWindow: engage)
+                        startedAt: DispatchTime.now())
         pressCurrentCandidate()
     }
 
@@ -393,7 +385,7 @@ final class WindowMover {
         let grab = candidate.point
         // The watchdog's release point: where the last nudge would leave the
         // cursor. Normal exits release wherever the drag actually got to.
-        let farthest = CGPoint(x: grab.x + pending.nudges[pending.nudges.count - 1], y: grab.y)
+        let farthest = CGPoint(x: grab.x + Self.nudges[Self.nudges.count - 1], y: grab.y)
         CGWarpMouseCursorPosition(grab)
         guard let token = button.press(at: grab, releaseAt: farthest, source: pending.source,
                                        ceiling: Self.buttonCeiling) else {
@@ -442,9 +434,9 @@ final class WindowMover {
     /// Posts the next of `nudges` as a drag event; the release point follows.
     private func postNudge(_ token: Int) {
         guard var pending = inFlight, isEngaging(token), button.isHeld(token),
-              pending.nudged < pending.nudges.count else { return }
+              pending.nudged < Self.nudges.count else { return }
         let grab = pending.candidate.point
-        let to = CGPoint(x: grab.x + pending.nudges[pending.nudged], y: grab.y)
+        let to = CGPoint(x: grab.x + Self.nudges[pending.nudged], y: grab.y)
         let from = pending.nudged == 0 ? grab : pending.release
         if let drag = CGEvent(mouseEventSource: pending.source, mouseType: .leftMouseDragged,
                               mouseCursorPosition: to, mouseButton: .left) {
@@ -482,13 +474,13 @@ final class WindowMover {
             inFlight = pending
             let dx = origin.x - was.x, dy = origin.y - was.y
             if abs(dx) >= 1 || abs(dy) >= 1 {
-                Log.mover.notice("drag engaged at \(grab, privacy: .public) after \(AX.ms(since: pending.pressedAt), privacy: .public)ms (window moved \(String(format: "%+.0f, %+.0f", dx, dy), privacy: .public) per \(source ?? "?", privacy: .public), nudge \(pending.nudged, privacy: .public)/\(pending.nudges.count, privacy: .public))")
+                Log.mover.notice("drag engaged at \(grab, privacy: .public) after \(AX.ms(since: pending.pressedAt), privacy: .public)ms (window moved \(String(format: "%+.0f, %+.0f", dx, dy), privacy: .public) per \(source ?? "?", privacy: .public), nudge \(pending.nudged, privacy: .public)/\(Self.nudges.count, privacy: .public))")
                 requestSwitch(token)
                 return
             }
         }
         let sinceNudge = TimeInterval(AX.ms(since: pending.firstNudgeAt)) / 1000
-        if sinceNudge >= pending.engageWindow {
+        if sinceNudge >= Self.engageWindow {
             guard pending.readable else {
                 // Can't tell either way (window gone from WindowServer's list
                 // and the app not answering AX). Switching is what the move
@@ -500,7 +492,7 @@ final class WindowMover {
             tryNextCandidate()
             return
         }
-        if pending.nudged < pending.nudges.count,
+        if pending.nudged < Self.nudges.count,
            sinceNudge >= Self.nudgeInterval * Double(pending.nudged) {
             postNudge(token)
         }
@@ -543,7 +535,7 @@ final class WindowMover {
     }
 
     /// The current candidate didn't start a window drag: release it (a
-    /// down/up 3pt apart is just a click) and press the next, or abort
+    /// short down/drag/up the app ignored as a drag) and press the next, or abort
     /// without switching when none are left or the time budget is spent.
     private func tryNextCandidate() {
         guard var pending = inFlight else { return }
@@ -646,7 +638,7 @@ final class WindowMover {
     private static func grabCandidates(for window: MovableWindow) -> [Candidate] {
         let f = window.frame
         // Chrome only drags from the top ~5pt of its tab strip (see
-        // `chromeNudges`); from +6pt down it swallows a synthesized drag.
+        // `chromeGrabInset`); from +6pt down it swallows a synthesized drag.
         let y = f.minY + (isChrome(window.pid) ? chromeGrabInset : defaultGrabInset)
         let xs = [f.midX, f.maxX - 160, f.maxX - 220, f.minX + 96, f.maxX - 28,
                   f.midX - 200, f.midX + 200]
